@@ -2,7 +2,7 @@
 // Editor (editor/edit.py) isi runner par child process ki tarah chalta hai: koi job file / token repo mein nahi likhi jati.
 // PUBLIC REPO: logs sab dekh sakte hain. Log mein koi naam, link, key ya error body NAHI. Tafseel sirf Google Sheet mein.
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,7 +34,7 @@ process.on('uncaughtException', crash);
 process.on('unhandledRejection', crash);
 const safeError = m => Object.assign(new Error(m), { safe: true });
 step = 'secrets check';
-for (const k of ['GOOGLE_SERVICE_ACCOUNT_JSON', 'SHEET_ID', 'TIKWM_KEY', ...(MODE === 'dry_run' ? [] : ['GEMINI_API_KEY'])])
+for (const k of ['GOOGLE_SERVICE_ACCOUNT_JSON', 'SHEET_ID', ...(MODE === 'dry_run' ? [] : ['GEMINI_API_KEY'])])
   if (!E[k]) throw safeError('Secret missing: ' + k);
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -107,32 +107,33 @@ async function appendRow(tab, obj) {
   return Number(r.updates.updatedRange.match(/![A-Z]+(\d+)/)[1]);
 }
 
-// ---------- TikTok (TikWM): ek waqt mein sirf ek call, 2 second ke waqfe se
+// ---------- TikTok (yt-dlp): ek waqt mein sirf ek profile, 5 second ke waqfe se
 let gate = Promise.resolve();
-const tikwmGate = () => { const mine = gate; gate = mine.then(() => sleep(2000)); return mine; };
+const ytGate = fn => { const mine = gate.then(fn); gate = mine.catch(() => {}).then(() => sleep(5000)); return mine; };
+const ytList = username => new Promise((resolve, reject) => {
+  const env = { ...E };
+  for (const k of ['GOOGLE_SERVICE_ACCOUNT_JSON', 'GEMINI_API_KEY', 'SHEET_ID']) delete env[k];   // yt-dlp ko secrets nahi chahiye
+  execFile(CFG.python, ['-m', 'yt_dlp', '--flat-playlist', '-J', '--no-warnings', '--sleep-requests', '2',
+    '--retries', '3', '--extractor-retries', '3', '--playlist-end', String(CFG.maxPages * 35),
+    `https://www.tiktok.com/@${username}`],
+    { env, timeout: 600000, maxBuffer: 50 * 1024 * 1024 },
+    (e, out, errOut) => {
+      if (e) return reject(new Error('yt-dlp error: ' + short(errOut || 'timeout')));
+      try { resolve(JSON.parse(out).entries || []); } catch { reject(new Error('yt-dlp ka jawab parh nahi saka')); }
+    });
+});
 async function fetchVideos(username) {
-  const videos = []; let cursor = 0, err = ''; const started = Date.now();
-  const oldest = Date.now() - CFG.daysWindow * 86400000;
-  for (let p = 0; p < CFG.maxPages && Date.now() - started < 900000; p++) {
-    let res = null;
-    for (let i = 0; i < 3 && !res; i++) {
-      await tikwmGate();
-      try {
-        const r = await http('https://api.tikwmapi.com/user/posts?' + new URLSearchParams({ unique_id: username, count: 35, cursor }),
-          { timeout: 60000, headers: { 'x-tikwmapi-key': E.TIKWM_KEY, Accept: 'application/json' } });
-        if (r.status === 200 && Number(r.body?.code) === 0) res = r.body;
-        else err = 'TikWM error: ' + short(r.body?.msg || r.body);
-      } catch (e) { err = 'TikWM request failed: ' + e.message; }
-    }
-    if (!res) break;
-    const page = res.data?.videos || [];
-    videos.push(...page);
-    if (!res.data?.hasMore || res.data.cursor == null) break;
-    if (page.length && page.every(v => toMs(v.create_time) < oldest)) break;
-    cursor = res.data.cursor;
+  let entries = [], err = '';
+  for (let i = 0; i < 3 && !entries.length; i++) {
+    if (i) await sleep(15000 * i);
+    try { entries = await ytGate(() => ytList(username)); } catch (e) { err = e.message; }
   }
-  if (!videos.length) throw new Error(err || 'Is profile se koi video nahi mili');
-  return videos;
+  if (!entries.length) throw new Error(err || 'Is profile se koi video nahi mili');
+  return entries.filter(Boolean).map(v => ({
+    video_id: v.id, title: v.description || v.title || '', create_time: v.timestamp, duration: v.duration,
+    play: `https://www.tiktok.com/@${username}/video/${v.id}`,
+    play_count: v.view_count, digg_count: v.like_count, comment_count: v.comment_count,
+    share_count: v.repost_count, collect_count: v.save_count }));
 }
 // TikTok caption mein AI ka zikr (hashtag / alfaz) = AI content ka ishara
 const AI_HINT = /#(ai\w*|sora\w*|veo3?|kling\w*|midjourney|runway\w*|deepfake)|\bai[- ]?(generated|video|art|image|voice|animation)\b|made (with|by) ai|(created|generated) (with|by) ai/i;
@@ -182,7 +183,7 @@ async function runEditor(a, video, uploadUrl, test) {
   const job = { job_id: id, media_url: video.media, upload_url: uploadUrl, page_access_token: a.page_access_token,
     brand: a.page_name, hook: video.topic, test_mode: test };
   const env = { ...EDITOR_DEFAULTS, ...E, PREVIEW_DIR: CFG.previewDir };
-  for (const k of ['GOOGLE_SERVICE_ACCOUNT_JSON', 'GEMINI_API_KEY', 'TIKWM_KEY']) delete env[k];   // editor ko inki zaroorat nahi
+  for (const k of ['GOOGLE_SERVICE_ACCOUNT_JSON', 'GEMINI_API_KEY']) delete env[k];   // editor ko inki zaroorat nahi
   await acquire();
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'reel-'));
   try {
