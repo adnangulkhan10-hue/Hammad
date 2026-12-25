@@ -50,21 +50,20 @@ def run(cmd):
 
 def download(url, path):
     last = ""
-    for _ in range(3):
+    for i in range(3):
         try:
-            with requests.get(url, stream=True, timeout=60,
-                              headers={"User-Agent": UA, "Referer": "https://www.tikwm.com/"}) as r:
-                r.raise_for_status()
-                with open(path, "wb") as f:
-                    for chunk in r.iter_content(1 << 20):
-                        f.write(chunk)
-            if os.path.getsize(path) > 10000:
+            p = subprocess.run([sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings", "--force-overwrites",
+                                "--retries", "5", "--extractor-retries", "3", "--sleep-requests", "2",
+                                "-S", "vcodec:h264",
+                                "-f", "b[vcodec!=none][format_id!=download]/b[vcodec!=none]",
+                                "-o", path, url], capture_output=True, text=True, timeout=300)
+            if p.returncode == 0 and os.path.exists(path) and os.path.getsize(path) > 10000:
                 return
-            last = "downloaded file is too small"
-        except Exception as e:
-            last = clean(e)
-        time.sleep(3)
-    raise RuntimeError("download failed: " + last[:200])
+            last = clean(p.stderr or "downloaded file is too small")[-200:]
+        except subprocess.TimeoutExpired:
+            last = "yt-dlp timeout"
+        time.sleep(10 * (i + 1))
+    raise RuntimeError("download failed: " + last)
 
 
 def transcribe(src):
@@ -335,7 +334,7 @@ def ass_time(t):
 
 
 def ass_clean(s):
-    s = re.sub(r"[\U00010000-\U0010FFFF☀-➿️‍]", "", str(s))
+    s = re.sub(r"[\U00010000-\U0010FFFF\u2600-\u27BF\uFE0F]", "", str(s))
     return re.sub(r"[{}\\]", "", s).replace("\n", " ").strip()
 
 
